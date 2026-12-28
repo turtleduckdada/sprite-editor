@@ -527,6 +527,7 @@
           step2.textContent = ''; step2.append(h('a', { href: url, target: '_blank', rel: 'noopener', id: 'dbOpen' }, 'OPEN DROPBOX, press Allow, copy the code ↗'));
         } catch (e) { fail(e); }
       }, { class: 'on' })), step2,
+      cloud.pending ? h('div', { class: 'muted' }, 'Already have a code? Paste it and press CONNECT. GET CODE again would replace it.') : null,
       h('div', { class: 'row' }, h('label', {}, 'Code'), code),
       h('div', { class: 'row' }, btn('2. CONNECT', async () => {
         try { await cloud.finish(code.value); browser(); await cloudRefresh(true); } catch (e) { fail(e); }
@@ -867,6 +868,22 @@
       for (const c of conflicts.values()) transfer.push(h('div', { class: 'item sel' }, h('b', {}, '⚠️ Changed on both: ' + c.mine.name),
         c.coll === 'configs' ? btn('COMPARE & RESOLVE', () => { if (doc.id !== c.mine.id) { if (dirty) return say('Save or undo the open scene first'); open(c.mine); } showConflict(c.mine, c.theirs); })
           : h('div', { class: 'row' }, btn('KEEP MINE', () => settleAsset(c, 'mine')), btn('TAKE THEIRS', () => settleAsset(c, 'theirs')))));
+      if (!serviceInfo && cloud.connected) transfer.push(h('div', { class: 'row' },
+        btn('PUT IN DROPBOX', async () => {
+          try {
+            const name = fileName().replace('.sprites.json', ' ' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.sprites.json');
+            await cloud.putScene(name, T.pack(doc, assets, true)); say('In Dropbox: exchange/' + name, 8000);
+          } catch (e) { say('⚠️ ' + (e instanceof TypeError ? 'No internet: not sent' : e.message), 10000); }
+        }, { id: 'cloudPut' }),
+        btn('GET FROM DROPBOX', async () => {
+          try {
+            const names = await cloud.listScenes();
+            show('exchange', btn('✕ CLOSE', closeOverlay), names.length ? names.map(n => h('div', { class: 'row' }, h('span', { class: 'grow' }, n), btn('IMPORT', async () => {
+              closeOverlay();
+              try { await importScene(await cloud.getScene(n)); } catch (e) { say('⚠️ ' + e.message, 8000); }
+            }))) : h('p', {}, 'No scenes in Dropbox yet.'));
+          } catch (e) { say('⚠️ ' + (e instanceof TypeError ? 'No internet' : e.message), 10000); }
+        }, { id: 'cloudGet' })));
       if (serviceInfo) transfer.push(h('div', { class: 'row' },
         btn('SYNC WITH PC', async () => { try { const n = await sync(); await adopt(); say('Sent ' + n.sent + ', received ' + n.got + (n.conflicts ? ', ⚠️ ' + n.conflicts + ' to resolve below' : '')); } catch (e) { say('⚠️ ' + e.message); } draw(); }),
         btn('PUT IN DROPBOX', async () => { const name = fileName().replace('.sprites.json', ' ' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.sprites.json'); await service.call('PUT', 'api/exchange/' + encodeURIComponent(name), T.pack(doc, assets, true)); say('Written: exchange/' + name); draw(); }),
