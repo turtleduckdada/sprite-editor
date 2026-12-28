@@ -38,7 +38,11 @@
   const rawPut = db.put.bind(db);
   db.put = (c, rec, opts) => { if (!syncing && c !== 'local') pendingLocal = true; return rawPut(c, rec, opts); };
 
-  async function loadAssets() { assets = {}; for (const a of await db.list('assets')) assets[a.id] = a; }
+  async function loadAssets() {
+    assets = {}; for (const a of await db.list('assets')) assets[a.id] = a;
+    /* an approval not yet in the library stays in force, whatever a download brought */
+    for (const p of await db.list('local')) if (p.id.startsWith('approval-') && p.packet && String(assets[p.sprite]?.savedAt || '') < p.approvedAt) assets[p.sprite] = p.packet.asset;
+  }
   const picture = a => T.contentHash(Object.assign({}, a, { edit: undefined }));
   /* from = the stored sprite these edits started from. If it has changed since, both versions are kept. */
   async function saveAsset(a, from) {
@@ -583,16 +587,62 @@
     Object.assign(next, { approved: true, savedAt: new Date().toISOString() });
     if (next.source && next.source.arcadeology) next.source.arcadeology.character = next.name.trim();
     const packet = { kind: 'approval', asset: next };
-    if (cloud.connected) {
-      await cloud.putRepair(A.newId('approve') + '.json', packet);
-    } else {
-      const receipt = remote && await service.call('POST', 'api/approval', packet);
-      if (!receipt?.queued) throw new Error('Connect Dropbox or the updated PC companion to approve');
-    }
+    /* kept here until the library shows it imported: an approval or a correction is never lost to a failed transfer or a restart */
+    const key = 'approval-' + next.id, old = await db.get('local', key);
+    await noteApproval({ id: key, rev: old ? old.rev : 0, sprite: next.id, title: next.name, approvedAt: next.savedAt,
+      file: A.newId('approve') + '.json', packet, status: 'PENDING', error: '', sentAt: 0, since: Date.now() });
     assets[a.id] = await db.put('assets', next); apply();
-    say('Approved on this device. Dropbox publication queued.', 6000);
+    await sendApprovals();
+    const now = approvals.get(key);
+    say(now.status === 'SYNCED' ? 'Approved and in the library.' : now.status === 'FAILED'
+      ? '🔴 Approved and kept on this device. It is sent again by itself. ' + now.error : '🟡 Approved. PENDING until the library has it.', 8000);
     return assets[a.id];
   }
+  const approvals = new Map();                                   // 'approval-<sprite>' -> its record, as stored
+  async function noteApproval(rec) { const saved = await db.put('local', rec); approvals.set(saved.id, saved); return saved; }
+  let sendChain = Promise.resolve();
+  function sendApprovals() { return (sendChain = sendChain.then(sendWaiting, sendWaiting)); }
+  async function inLibraryNow(rec) {                              // the library itself holds this approval, or a newer one
+    if (cloud.connected) {
+      const e = cloud.entries.find(x => x.id === rec.sprite);
+      if (!e || e.quarantine) return false;
+      const { asset } = await cloud.get(rec.sprite);
+      return !!asset.approved && String(asset.savedAt) >= rec.approvedAt;
+    }
+    if (!remote) return false;
+    const r = await service.call('GET', 'api/approval/' + encodeURIComponent(rec.sprite));
+    return !!r.approved && String(r.savedAt) >= rec.approvedAt;
+  }
+  async function sendWaiting() {
+    for (let rec of (await db.list('local')).filter(x => x.id.startsWith('approval-'))) {
+      approvals.set(rec.id, rec);
+      if (rec.status === 'SYNCED') continue;
+      try {
+        if (await inLibraryNow(rec).catch(() => false)) { await noteApproval({ ...rec, packet: null, status: 'SYNCED', error: '' }); continue; }
+        /* the same file name every time, so sending again cannot make a second import */
+        if (!rec.sentAt || Date.now() - rec.sentAt > 6e5) {
+          if (cloud.connected) await cloud.putRepair(rec.file, rec.packet);
+          else {
+            const receipt = remote && await service.call('POST', 'api/approval', rec.packet);
+            if (!receipt?.queued) throw new Error('Connect Dropbox or the PC companion.');
+          }
+          rec = await noteApproval({ ...rec, sentAt: Date.now() });
+        }
+        const late = Date.now() - rec.since > 36e5;
+        await noteApproval({ ...rec, status: late ? 'FAILED' : 'PENDING', error: late ? 'Sent, but the PC has not imported it.' : '' });
+      } catch (e) { await noteApproval({ ...rec, status: 'FAILED', error: e.message }); }
+    }
+  }
+  function approvalRows() {
+    const rows = [...approvals.values()].filter(r => r.status !== 'SYNCED' || Date.now() - r.since < 864e5);
+    if (!rows.length) return null;
+    const mark = { PENDING: '🟡', SYNCED: '🟢', FAILED: '🔴' };
+    return h('div', { id: 'approvals' }, h('h3', {}, 'Approvals'), rows.map(r => h('div', { class: 'row', 'data-approval': r.sprite, 'data-status': r.status },
+      h('span', {}, mark[r.status] + ' ' + r.status + ' · ' + r.title + (r.error ? ' · ' + r.error : '')),
+      r.status === 'SYNCED' ? null : btn('RETRY', () => noteApproval({ ...approvals.get(r.id), sentAt: 0 }).then(sendApprovals).then(() => quarantineBrowser()).catch(x => say('⚠️ ' + x.message, 8000))))));
+  }
+  setTimeout(() => sendApprovals().catch(() => {}), 4000);       // also after a restart
+  setInterval(() => { if ([...approvals.values()].some(r => r.status !== 'SYNCED')) { if (cloud.connected) cloudRefresh(); else sendApprovals().catch(() => {}); } }, 60000);
   const repair = { game: '', reason: '' };
   function quarantineBrowser(reset = false) {
     const scroll = reset ? 0 : $('overlay').scrollTop;
@@ -604,7 +654,7 @@
     const run = fn => async () => { try { await fn(); } catch (e) { say('⚠️ ' + (e instanceof TypeError ? 'No internet' : e.message), 9000); } };
     const full = async e => assets[e.id] || cloudGet(e.id);
     const grid = h('div', { class: 'cards' });
-    show('quarantine', h('div', { class: 'row' }, btn('← SPRITE +', browser), h('b', {}, 'Quarantine: ' + rows.length)),
+    show('quarantine', h('div', { class: 'row' }, btn('← SPRITE +', browser), h('b', {}, 'Quarantine: ' + rows.length)), approvalRows(),
       h('div', { class: 'row' }, pick('game', 'All games', all.map(a => a.gameName)), pick('reason', 'All reasons', all.map(why))),
       grid);
     virtualCards(grid, rows, e => {
@@ -623,6 +673,7 @@
     const before = cloud.checked + '|' + cloud.error;
     try {
       const n = await cloud.refresh();
+      sendApprovals().catch(() => {});
       if (n.updated) { await loadAssets(); apply(); }
       await cloudScenes();
       const missing = doc.sprites.filter(s => !assets[s.asset] && cloud.entries.some(e => e.id === s.asset));
