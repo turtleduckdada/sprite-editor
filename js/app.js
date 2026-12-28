@@ -15,6 +15,7 @@
   const field = (value, fn, type) => h('input', { type: type || 'text', value: value === undefined ? '' : value, class: 'grow', onchange: e => fn(e.target.value) });
 
   const hub = E.createHub(), player = E.createPlayer(hub), renderer = window.SpriteLayer.createRenderer(player);
+  const previews = window.SpriteLayer.createRenderer(player, 48);
   const stage = $('stage'), pen = stage.getContext('2d');
   let db, assets = {}, doc, selected = null, tab = 'LAYERS', dirty = false, autoRecall = true, undo = [], redo = [];
   let serviceInfo = null, library = {}, requests = [], files = [], queue = null, message = '', messageUntil = 0;
@@ -193,6 +194,7 @@
       if (doc.id === snap.id) { doc.rev = rec.rev; doc.savedAt = rec.savedAt; base = T.contentHash(rec); dirty = T.contentHash(doc) !== base; saveDraft(); }
       say('Saved: ' + rec.name + (doc.id === snap.id && dirty ? ' · newer changes not saved yet' : ''));
       if (remote) { await sync().catch(e => say('Saved here; PC later: ' + e.message)); await adopt(); }
+      else if (cloud.connected) await cloudScenes();
       else if (service) say('Saved on this device. It goes to the PC when the PC is back.', 6000);
     } catch (e) { say(e instanceof S.Conflict ? '⚠️ Changed in another window. Your edits are kept: SAVE AS.' : '⚠️ Not saved: ' + e.message, 8000); draw(); return false; }
     draw(); return true;
@@ -470,8 +472,57 @@
 
   /* ---------- overlay: sprite browser ---------- */
   let overlayKind = '', thumbs = [];
-  function closeOverlay() { $('overlay').hidden = true; $('overlay').textContent = ''; thumbs = []; overlayKind = ''; }
-  function show(kind, ...kids) { const o = $('overlay'); overlayKind = kind; o.textContent = ''; o.append(...kids.flat().filter(Boolean)); o.hidden = false; }
+  let disposeCards = () => {};
+  function closeOverlay() { disposeCards(); $('overlay').hidden = true; $('overlay').textContent = ''; thumbs = []; overlayKind = ''; }
+  function show(kind, ...kids) {
+    disposeCards();
+    const o = $('overlay'), same = overlayKind === kind;
+    overlayKind = kind; o.textContent = ''; o.append(...kids.flat().filter(Boolean)); o.hidden = false;
+    if (!same) o.scrollTop = 0;
+  }
+
+  function virtualCards(grid, rows, make, reset = false) {
+    const overlay = $('overlay'), scroll = reset ? 0 : overlay.scrollTop;
+    disposeCards();
+    const height = 248, gap = 8, step = height + gap;
+    let cards = new Map(), scheduled = 0;
+    grid.classList.add('virtual-cards');
+    grid.replaceChildren();
+    function render() {
+      scheduled = 0;
+      const width = grid.clientWidth, top = grid.getBoundingClientRect().top;
+      const cols = Math.max(1, Math.floor((width + gap) / (160 + gap)));
+      const rowCount = Math.ceil(rows.length / cols);
+      grid.style.height = Math.max(0, rowCount * step - gap) + 'px';
+      const first = Math.max(0, Math.floor((overlay.getBoundingClientRect().top - top) / step) - 1) * cols;
+      const last = Math.min(rows.length, (Math.ceil((overlay.getBoundingClientRect().bottom - top) / step) + 1) * cols);
+      for (const [index, card] of cards) {
+        if (index < first || index >= last) { card.remove(); cards.delete(index); }
+      }
+      thumbs = thumbs.filter(th => th.c.isConnected);
+      for (let index = first; index < last; index++) {
+        if (!cards.has(index)) {
+          const card = make(rows[index]); cards.set(index, card); grid.append(card);
+        }
+        const card = cards.get(index), cell = (width + gap) / cols;
+        card.style.left = (index % cols) * cell + 'px';
+        card.style.top = Math.floor(index / cols) * step + 'px';
+        card.style.width = cell - gap + 'px';
+        card.style.height = height + 'px';
+      }
+    }
+    const schedule = () => { if (!scheduled) scheduled = requestAnimationFrame(render); };
+    const size = new ResizeObserver(schedule);
+    size.observe(overlay);
+    overlay.addEventListener('scroll', schedule, { passive: true });
+    disposeCards = () => {
+      size.disconnect(); overlay.removeEventListener('scroll', schedule);
+      cancelAnimationFrame(scheduled); cards.clear(); disposeCards = () => {};
+    };
+    render();
+    overlay.scrollTop = scroll;
+    schedule();
+  }
   function thumb(asset, animName) {
     const c = h('canvas', { class: 'thumb', width: 128, height: 128 });
     thumbs.push({ c, asset, anim: animName || Object.keys(asset.anims)[0] });
@@ -479,11 +530,13 @@
   }
   function drawThumbs(t) {
     for (const th of thumbs) {
+      const bounds = th.c.getBoundingClientRect();
+      if (bounds.bottom <= 0 || bounds.top >= innerHeight || !bounds.width) continue;
       const g = th.c.getContext('2d'), a = th.asset, anim = a.anims[th.anim];
       g.clearRect(0, 0, 128, 128); g.imageSmoothingEnabled = false;
       const seq = anim && anim.frames.length ? E.sequence(anim) : [0], f = a.frames[th.still !== undefined ? th.still : seq[Math.floor(t / (a.frames[seq[0]] || { ms: 120 }).ms) % seq.length]];
       if (!f) continue;
-      const s = renderer.sheet(a, f.s, {});
+      const s = previews.sheet(a, f.s, {});
       if (!s) continue;
       const k = Math.min(128 / f.w, 128 / f.h);
       g.drawImage(s, f.x, f.y, f.w, f.h, (128 - f.w * k) / 2, 128 - f.h * k, f.w * k, f.h * k);
@@ -492,23 +545,98 @@
   /* ---------- the Dropbox sprite library ---------- */
   const cloud = window.SpriteCloud.createCloud(db);
   let redrawBrowser = () => {};
+  let pcEntries = new Map();
+  let cloudEntries = new Map();
+  let indexedCloud;
+  function listed(id) {
+    if (indexedCloud !== cloud.entries) {
+      indexedCloud = cloud.entries;
+      cloudEntries = new Map(indexedCloud.map(entry => [entry.id, entry]));
+    }
+    return cloudEntries.get(id) || pcEntries.get(id);
+  }
+  async function readPcIndex() {
+    if (!remote) return;
+    const manifest = await service.call('GET', 'api/sprite-index');
+    if (manifest?.type === 'sprite-library') pcEntries = new Map(manifest.assets.map(e => [e.id, e]));
+  }
   const cloudNew = () => cloud.entries.filter(e => !assets[e.id]);
+  /* QUARANTINE and character groups come from the library list; an approval made here wins until the PC has published it */
+  const held = a => !a.approved && ((listed(a.id) || {}).quarantine || a.quarantine) || null;
+  const grouped = a => { const entry = listed(a.id); return !!(entry && (entry.grouped || entry.duplicateOf)); };
+  const inLibrary = a => !held(a) && !grouped(a);
+  async function cloudScenes() {
+    if (!cloud.connected || remote) return;
+    try { if ((await cloud.syncScenes()).length) { await adopt(); if (!dirty) draw(); } }
+    catch (e) { if (!(e instanceof TypeError)) say('⚠️ Scenes not synced: ' + e.message, 8000); }
+  }
+  async function approve(a) {
+    const why = held(a);
+    if (why && /ROM hack/.test(why.reason)) throw new Error('This comes from a ROM hack: it cannot be approved');
+    const manual = a.id.startsWith('a-manual-held-') && a.source?.manual_rejection;
+    if (!manual && !['Character', 'Enemy', 'Boss'].includes(a.category)) throw new Error('Set the kind to Character, Enemy or Boss first');
+    if (!a.name.trim() || /^(sprite|unidentified|unknown)\b/i.test(a.name)) throw new Error('Name the character first');
+    if (!Object.keys(a.anims).length || Object.values(a.anims).some(move =>
+      !move.frames.length || move.frames.some(i => !Number.isInteger(i) || !a.frames[i]))) throw new Error('An animation has no valid frames');
+    const next = clone(a);
+    delete next.quarantine;
+    Object.assign(next, { approved: true, savedAt: new Date().toISOString() });
+    if (next.source && next.source.arcadeology) next.source.arcadeology.character = next.name.trim();
+    const packet = { kind: 'approval', asset: next };
+    if (cloud.connected) {
+      await cloud.putRepair(A.newId('approve') + '.json', packet);
+    } else {
+      const receipt = remote && await service.call('POST', 'api/approval', packet);
+      if (!receipt?.queued) throw new Error('Connect Dropbox or the updated PC companion to approve');
+    }
+    assets[a.id] = await db.put('assets', next); apply();
+    say('Approved on this device. Dropbox publication queued.', 6000);
+    return assets[a.id];
+  }
+  const repair = { game: '', reason: '' };
+  function quarantineBrowser(reset = false) {
+    const scroll = reset ? 0 : $('overlay').scrollTop;
+    thumbs = [];
+    const all = [...Object.values(assets).filter(held), ...cloudNew().filter(e => e.quarantine)];
+    const why = a => (assets[a.id] ? held(a) : a.quarantine).reason;
+    const pick = (key, label, values) => select(repair[key], [['', label], ...[...new Set(values)].sort().map(x => [x, x])], v => { repair[key] = v; quarantineBrowser(true); });
+    const rows = all.filter(a => (!repair.game || a.gameName === repair.game) && (!repair.reason || why(a) === repair.reason));
+    const run = fn => async () => { try { await fn(); } catch (e) { say('⚠️ ' + (e instanceof TypeError ? 'No internet' : e.message), 9000); } };
+    const full = async e => assets[e.id] || cloudGet(e.id);
+    const grid = h('div', { class: 'cards' });
+    show('quarantine', h('div', { class: 'row' }, btn('← SPRITE +', browser), h('b', {}, 'Quarantine: ' + rows.length)),
+      h('div', { class: 'row' }, pick('game', 'All games', all.map(a => a.gameName)), pick('reason', 'All reasons', all.map(why))),
+      grid);
+    virtualCards(grid, rows, e => {
+        const a = assets[e.id];
+        return h('div', { class: 'card', 'data-held': e.id }, a ? thumb(a) : btn('SHOW', run(async () => { await full(e); quarantineBrowser(); })),
+          h('b', {}, e.name), h('div', { class: 'muted' }, e.gameName), h('div', { class: 'muted' }, why(e)),
+          /ROM hack/.test(why(e)) ? null : h('div', { class: 'row' }, btn('FIX', run(async () => frameEditor(await full(e))), { class: 'on' }),
+            btn('APPROVE', run(async () => { await approve(await full(e)); quarantineBrowser(); }))));
+    }, reset);
+    $('overlay').scrollTop = scroll;
+  }
   /* look for new sprites; quiet unless asked or something changed */
   async function cloudRefresh(asked) {
     if (!cloud.connected) return;
+    navigator.storage?.persist?.().catch(() => {});      /* ask the browser not to clear the sign-in and sprites */
+    const before = cloud.checked + '|' + cloud.error;
     try {
       const n = await cloud.refresh();
       if (n.updated) { await loadAssets(); apply(); }
+      await cloudScenes();
       const missing = doc.sprites.filter(s => !assets[s.asset] && cloud.entries.some(e => e.id === s.asset));
       for (const s of missing) await cloudGet(s.asset);
       if (n.added || n.updated) say('Dropbox: ' + n.added + ' new, ' + n.updated + ' updated');
       else if (asked) say('Dropbox: nothing new');
-      if (overlayKind === 'browser' && (asked || n.added || n.updated) && !/INPUT|SELECT/.test(document.activeElement.tagName)) redrawBrowser();
-    } catch (e) { if (asked) say('⚠️ ' + cloud.error, 8000); if (overlayKind === 'browser' && asked) redrawBrowser(); }
+      const first = before.startsWith('|') || !before.endsWith('|');      /* never checked, or an error to clear */
+      if (overlayKind === 'browser' && (asked || first || n.added || n.updated || n.moved) && !/INPUT|SELECT/.test(document.activeElement.tagName)) redrawBrowser();
+    } catch (e) { if (asked) say('⚠️ ' + cloud.error, 8000); if (overlayKind === 'browser' && (asked || before !== cloud.checked + '|' + cloud.error)) redrawBrowser(); }
   }
-  async function cloudGet(id) {
-    const { asset } = await cloud.get(id);
-    assets[id] = asset; apply();
+  async function cloudGet(id, signal, defer = false) {
+    const { asset } = await cloud.get(id, signal);
+    assets[id] = asset;
+    if (!defer) apply();
     return asset;
   }
   function connectDropbox() {
@@ -534,45 +662,102 @@
       }, { class: 'on' }), cloud.connected ? btn('DISCONNECT', async () => { await cloud.disconnect(); browser(); say('Dropbox disconnected; downloaded sprites are kept'); }) : null),
       h('div', { id: 'dbNote', class: 'muted' }));
   }
+  const offline = { controller: null, attempted: 0, downloaded: 0, failed: new Map(), paused: false };
+  const pendingOffline = cloudNew;
+  function refreshOfflineBar() {
+    const prior = $('cloudBar');
+    const progress = $('offlineProgress');
+    if (progress && prior.querySelector('[data-cancel-download]') && offline.controller) progress.textContent = offlineProgress();
+    else if (prior) prior.replaceWith(cloudBar());
+  }
+  const offlineProgress = () => offline.downloaded + ' downloaded this run · ' +
+    pendingOffline().length + ' remaining' + (offline.paused ? ' · Paused' : '') + (offline.controller ? ' · ' + offline.attempted + ' checked' : '');
+  async function getOffline(retryOnly = false) {
+    if (offline.controller) return;
+    const batch = pendingOffline().filter(e => !retryOnly || offline.failed.has(e.id));
+    const controller = offline.controller = new AbortController();
+    offline.attempted = offline.downloaded = 0;
+    offline.paused = false;
+    refreshOfflineBar();
+    try {
+      for (const e of batch) {
+        if (controller.signal.aborted) break;
+        const transfer = new AbortController();
+        const cancel = () => transfer.abort();
+        controller.signal.addEventListener('abort', cancel, { once: true });
+        const timer = setTimeout(cancel, 30000);
+        try {
+          if (!assets[e.id]) { await cloudGet(e.id, transfer.signal, true); offline.downloaded++; }
+          offline.failed.delete(e.id);
+        } catch (err) {
+          if (!controller.signal.aborted) offline.failed.set(e.id, { name: e.name, error:
+            transfer.signal.aborted ? 'Timed out' : err instanceof TypeError ? 'Network request failed' : err.message });
+          if ([401, 429].includes(err.status) || /Dropbox sign-in ended|Dropbox permission missing/.test(err.message)) {
+            offline.paused = true;
+          }
+        } finally {
+          clearTimeout(timer); controller.signal.removeEventListener('abort', cancel);
+        }
+        if (controller.signal.aborted) break;
+        offline.attempted++;
+        refreshOfflineBar();
+        if (offline.paused) break;
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+    } finally {
+      offline.paused ||= controller.signal.aborted;
+      offline.controller = null;
+      apply();
+      if (overlayKind === 'browser') redrawBrowser();
+      if (overlayKind === 'quarantine') quarantineBrowser();
+    }
+  }
   const cloudBar = () => h('div', { class: 'row', id: 'cloudBar' },
     cloud.connected ? [btn('REFRESH', () => cloudRefresh(true), { id: 'cloudRefresh', class: 'on' }),
-      cloudNew().length ? btn('GET ALL ' + cloudNew().length + ' FOR OFFLINE', async () => {
-        try { for (const e of cloudNew()) await cloudGet(e.id); say('All downloaded'); } catch (err) { say('⚠️ ' + err.message, 8000); }
-        if (overlayKind === 'browser') redrawBrowser();
-      }) : null,
+      offline.controller ? btn('CANCEL DOWNLOAD', () => offline.controller?.abort(), { 'data-cancel-download': '' }) :
+        pendingOffline().length ? btn(offline.paused ? 'RESUME OFFLINE DOWNLOAD' : 'GET ALL ' + pendingOffline().length + ' FOR OFFLINE', () => getOffline()) : null,
+      !offline.controller && pendingOffline().some(e => offline.failed.has(e.id)) ? btn('RETRY FAILED', () => getOffline(true)) : null,
+      h('span', { id: 'offlineProgress', class: 'muted', role: 'status' }, offlineProgress()),
+      !offline.controller && offline.failed.size ? h('details', {}, h('summary', {}, offline.failed.size + ' failed'),
+        h('ul', {}, [...offline.failed.values()].map(f => h('li', {}, f.name + ' · ' + f.error)))) : null,
       h('span', { class: 'grow muted' }, cloud.error || (cloud.checked ? 'Dropbox checked ' + new Date(cloud.checked).toLocaleTimeString() : 'Dropbox not checked yet'))] : null,
     btn(cloud.connected ? 'DROPBOX ⚙' : 'CONNECT DROPBOX', connectDropbox, { id: 'cloudSetup' }));
 
   const filter = { game: '', text: '', category: '' };
   function browser() {
+    const opening = overlayKind !== 'browser';          /* every opening of SPRITE + looks in Dropbox again */
+    const scroll = opening ? 0 : $('overlay').scrollTop;
     thumbs = [];
     redrawBrowser = browser;
-    const list = Object.values(assets), remoteOnly = cloudNew();
+    const list = Object.values(assets).filter(inLibrary), remoteOnly = cloudNew().filter(e => !e.quarantine && !e.grouped && !e.duplicateOf);
     const games = [...new Set([...A.GAMES, ...list.map(a => a.gameName), ...remoteOnly.map(e => e.gameName)])];
     const grid = h('div', { class: 'cards' }), found = h('div', {});
-    const refill = () => {
-      thumbs = []; grid.textContent = ''; found.textContent = '';
+    const refill = (reset = false) => {
+      found.textContent = '';
       const q = filter.text.toLowerCase();
       const hits = list.filter(a => (!filter.game || a.gameName === filter.game) && (!filter.category || a.category === filter.category) &&
         (!q || (a.name + ' ' + a.gameName + ' ' + Object.keys(a.anims).join(' ')).toLowerCase().includes(q)));
-      hits.forEach(a => {
-        const img = thumb(a), th = thumbs[thumbs.length - 1];
-        grid.append(h('div', { class: 'card', 'data-asset': a.id }, img, h('b', {}, a.name), h('div', { class: 'muted' }, a.gameName + ' · ' + a.category),
-          h('div', { class: 'row' }, select(th.anim, Object.keys(a.anims), v => { th.anim = v; delete th.still; }),
+      const localCard = a => {
+        const aliases = listed(a.id)?.duplicateMoves || {};
+        const moves = Object.keys(a.anims).filter(name => !aliases[name]);
+        const img = thumb(a, moves[0]), th = thumbs[thumbs.length - 1];
+        return h('div', { class: 'card', 'data-asset': a.id }, img, h('b', {}, a.name), h('div', { class: 'muted' }, a.gameName + ' · ' + a.category),
+          h('div', { class: 'row' }, select(th.anim, moves, v => { th.anim = v; delete th.still; }),
             btn('ADD', () => { addSprite(a, { anim: th.anim }); }, { class: 'on' }),
-            btn('PARTS', () => parts(a)), btn('EDIT', () => frameEditor(a)))));
-      });
+            btn('PARTS', () => parts(a)), btn('EDIT', () => frameEditor(a))));
+      };
       const waitingCloud = remoteOnly.filter(e => !assets[e.id] && (!filter.game || e.gameName === filter.game) && (!filter.category || e.category === filter.category) &&
         (!q || (e.name + ' ' + e.gameName + ' ' + e.character + ' ' + (e.moves || []).join(' ')).toLowerCase().includes(q)));
-      waitingCloud.forEach(e => {
+      const remoteCard = e => {
         const get = async add => {
-          try { const a = await cloudGet(e.id); if (add) addSprite(a); else say('Downloaded ' + a.name); refill(); }
+          try { const a = await cloudGet(e.id); if (add) addSprite(a); else say('Downloaded ' + a.name); if (overlayKind === 'browser') browser(); }
           catch (err) { say('⚠️ ' + (err instanceof TypeError ? 'No internet: not downloaded yet' : err.message), 8000); }
         };
-        grid.append(h('div', { class: 'card', 'data-cloud': e.id }, h('b', {}, e.name), h('div', { class: 'muted' }, e.gameName + ' · ' + e.category),
+        return h('div', { class: 'card', 'data-cloud': e.id }, h('b', {}, e.name), h('div', { class: 'muted' }, e.gameName + ' · ' + e.category),
           h('div', { class: 'muted' }, [e.character, (e.moves || []).join(', ')].filter(Boolean).join(' · ')), h('div', { class: 'muted' }, '☁ in Dropbox'),
-          h('div', { class: 'row' }, btn('ADD', () => get(true), { class: 'on' }), btn('GET', () => get(false)))));
-      });
+          h('div', { class: 'row' }, btn('ADD', () => get(true), { class: 'on' }), btn('GET', () => get(false))));
+      };
+      virtualCards(grid, [...hits, ...waitingCloud], a => assets[a.id] ? localCard(assets[a.id]) : remoteCard(a), reset);
       const name = filter.game || (q && games.find(g => g.toLowerCase().includes(q)));
       if (!hits.length && !waitingCloud.length) found.append(h('p', {}, name ? '🟡 ' + name + ': no sprites yet (pending).' : 'Nothing matches.'));
       const waiting = files.filter(f => (name && T.matchTitle(f.name, [name])) || (q && f.name.toLowerCase().includes(q)));
@@ -580,14 +765,18 @@
       if (name) found.append(h('div', { class: 'row' }, btn('REQUEST ' + name, () => request(name)), T.links(name).map(([l, u]) => h('a', { href: u, target: '_blank', rel: 'noopener' }, l + ' ↗'))));
     };
     show('browser',
-      h('div', { class: 'row' }, btn('✕ CLOSE', closeOverlay), btn('IMPORT FILES', () => $('filePick').click(), { class: 'on' }), btn('GAMES & SOURCING', () => { closeOverlay(); tab = 'SOURCES'; draw(); })),
+      h('div', { class: 'row' }, btn('✕ CLOSE', closeOverlay), btn('QUARANTINE', quarantineBrowser, { id: 'quarantine' }), btn('IMPORT FILES', () => $('filePick').click(), { class: 'on' }), btn('GAMES & SOURCING', () => { closeOverlay(); tab = 'SOURCES'; draw(); })),
       cloudBar(),
+      !serviceInfo && !list.length && !remoteOnly.length ? h('p', { id: 'cloudWhy' }, !cloud.connected ? '🔴 This browser is not connected to Dropbox, so there are no sprites to show. Press CONNECT DROPBOX.'
+        : cloud.error ? '⚠️ ' + cloud.error : '🔎 Loading the Dropbox library…') : null,
       h('div', { class: 'row' },
-        select(filter.game, [['', 'All games'], ...games.map(g => [g, g + (list.some(a => a.gameName === g) || remoteOnly.some(e => e.gameName === g) ? ' (' + (list.filter(a => a.gameName === g).length + remoteOnly.filter(e => e.gameName === g).length) + ')' : ' · pending')])], v => { filter.game = v; refill(); }),
-        select(filter.category, [['', 'All kinds'], ...A.CATEGORIES], v => { filter.category = v; refill(); }),
-        h('input', { type: 'search', class: 'grow', placeholder: 'Search characters, objects…', value: filter.text, oninput: e => { filter.text = e.target.value; refill(); } })),
+        select(filter.game, [['', 'All games'], ...games.map(g => [g, g + (list.some(a => a.gameName === g) || remoteOnly.some(e => e.gameName === g) ? ' (' + (list.filter(a => a.gameName === g).length + remoteOnly.filter(e => e.gameName === g).length) + ')' : ' · pending')])], v => { filter.game = v; refill(true); }),
+        select(filter.category, [['', 'All kinds'], ...A.CATEGORIES], v => { filter.category = v; refill(true); }),
+        h('input', { type: 'search', class: 'grow', placeholder: 'Search characters, objects…', value: filter.text, oninput: e => { filter.text = e.target.value; refill(true); } })),
       grid, found);
     refill();
+    $('overlay').scrollTop = scroll;
+    if (opening) cloudRefresh();
   }
   const fileRow = f => h('div', { class: 'row' }, h('span', { class: 'grow' }, f.name), btn('IMPORT', async () => {
     try { const r = await importFromPc(f); frameEditor(r.known ? assets[r.asset.id] : r.asset, !r.known); } catch (e) { importFailed(e.message); }
@@ -663,12 +852,24 @@
       found.groups.forEach((gr, n) => a.anims['Group ' + (n + 1)] = A.anim(gr.map(i => start + i), { loop: true }));
       cur = start; preview = Object.keys(a.anims)[0]; refresh();
     }
+    async function join() {
+      const k = prompt('Join frame ' + cur + ' with which frame number?');
+      if (k === null) return;
+      const f = a.frames[cur], p = a.frames[+k];
+      if (!/^\d+$/.test(k) || !p || +k === cur) return say('No such frame');
+      const x = Math.min(-f.px, -p.px), y = Math.min(-f.py, -p.py), w = Math.max(f.w - f.px, p.w - p.px) - x, ht = Math.max(f.h - f.py, p.h - p.py) - y;
+      const c = document.createElement('canvas'); c.width = w; c.height = ht;
+      const ctx = c.getContext('2d');
+      for (const b of [f, p]) ctx.drawImage(await bitmap(a.sheets[b.s]), b.x, b.y, b.w, b.h, -b.px - x, -b.py - y, b.w, b.h);
+      a.frames[cur] = { s: a.sheets.length, x: 0, y: 0, w, h: ht, px: -x, py: -y, ms: f.ms };
+      a.sheets.push(c.toDataURL('image/png')); sheetNo = a.sheets.length - 1; refresh();
+    }
     function refresh() {
       const f = a.frames[cur];
       info.textContent = '';
       info.append(
         h('div', { class: 'row' }, h('b', {}, 'Frame ' + cur + ' of ' + a.frames.length), btn('◀ EARLIER', () => move(-1)), btn('LATER ▶', () => move(1)),
-          btn('+ BOX', () => { a.frames.push(A.frameOf({ x: 0, y: 0, w: cw, h: ch }, sheetNo, 120)); cur = a.frames.length - 1; refresh(); }), btn('DELETE', remove)),
+          btn('+ BOX', () => { a.frames.push(A.frameOf({ x: 0, y: 0, w: cw, h: ch }, sheetNo, 120)); cur = a.frames.length - 1; refresh(); }), btn('DELETE', remove), btn('JOIN…', () => join().catch(e => say('⚠️ ' + e.message)))),
         h('div', { class: 'row' }, ['x', 'y', 'w', 'h', 'px', 'py', 'ms'].map(k => h('span', {}, k + ' ', h('input', { type: 'number', value: f[k], style: 'width:80px', onchange: e => { f[k] = Math.round(+e.target.value) || 0; if (k === 'w' || k === 'h') f[k] = Math.max(1, f[k]); refresh(); } })))),
         h('div', { class: 'row' }, btn('PIVOT: TAP', () => { mode = mode === 'pivot' ? 'box' : 'pivot'; refresh(); }, { class: mode === 'pivot' ? 'on' : '' }),
           btn('ALIGN ALL: FEET CENTRE', () => { a.frames.forEach(x => { x.px = Math.floor(x.w / 2); x.py = x.h; }); refresh(); }),
@@ -687,19 +888,27 @@
       if (thumbs[0]) thumbs[0].anim = a.anims[preview] ? preview : Object.keys(a.anims)[0];
       paint();
     }
-    async function done() {
+    async function done(approval = false) {
       const clean = Object.values(a.anims).every(n => n.frames.length);
       if (!clean) return say('An animation has no frames');
       let saved;
-      try { saved = await saveAsset(a, from); } catch (e) { return; }
+      try {
+        if (approval) {
+          const old = await db.get('assets', a.id);
+          if (!old || picture(old) !== from) throw new Error('This sprite changed elsewhere. Reopen FIX to continue.');
+          saved = await approve(a);
+        } else saved = await saveAsset(a, from);
+      } catch (e) { if (approval) say('⚠️ ' + e.message, 9000); return; }
       if (isNew) addSprite(saved);
       else if (saved.id !== a.id && doc.sprites.some(s => s.asset === a.id)) edit(() => doc.sprites.forEach(s => { if (s.asset === a.id) s.asset = saved.id; }));
       const uses = doc.sprites.filter(s => s.asset === saved.id);
       if (renames.length && uses.length) edit(() => uses.forEach(s => renames.forEach(([was, now]) => renameMove(s, was, now))));
-      apply(); closeOverlay(); draw();
+      apply(); if (approval) quarantineBrowser(true); else closeOverlay(); draw();
+      return saved;
     }
     show('editor',
-      h('div', { class: 'row' }, btn('✕ CANCEL', closeOverlay), btn(isNew ? 'SAVE & ADD' : 'SAVE', done, { class: 'big' })),
+      h('div', { class: 'row' }, btn('✕ CANCEL', closeOverlay), btn(isNew ? 'SAVE & ADD' : 'SAVE', () => done(), { class: 'big' }),
+        held(original) ? btn('SAVE & APPROVE', () => done(true), { class: 'on' }) : null),
       h('div', { class: 'row' }, h('label', {}, 'Name'), field(a.name, v => a.name = v || a.name)),
       h('div', { class: 'row' }, h('label', {}, 'Game'), h('input', { class: 'grow', value: a.gameName, list: 'gameList', onchange: e => { a.gameName = e.target.value.trim() || 'My sprites'; a.game = E.slug(a.gameName); } }),
         h('datalist', { id: 'gameList' }, A.GAMES.map(x => h('option', { value: x }))), select(a.category, A.CATEGORIES, v => a.category = v)),
@@ -726,6 +935,28 @@
     if (p.speeds && p.speeds[was] !== undefined) { p.speeds[now] = p.speeds[was]; delete p.speeds[was]; }
   }
   const setPlay = (s, change) => edit(() => { s.play = Object.assign({ mode: 'midi' }, s.play, change); });
+
+  /* ONE SHOT / LOOP, where a one-shot goes next, and the one MIDI note that fires this move (a line on the MUSIC tab) */
+  function moveExtras(s, p, n, names) {
+    const kinds = p.kinds || {}, back = p.back || {};
+    const own = r => r.on === 'note' && r.anim && r.anim.length === 1 && r.anim[0] === n && r.lo === r.hi;
+    const rule = s.rules.find(own);
+    const trigger = (note, ch) => edit(() => {
+      s.rules = s.rules.filter(r => !own(r));
+      if (note !== '') s.rules.unshift({ on: 'note', ch: ch >= 1 && ch <= 16 ? [ch] : [], lo: Math.max(0, Math.min(127, +note)), hi: Math.max(0, Math.min(127, +note)), anim: [n] });
+    });
+    const input = (label, value, fn) => h('span', {}, label + ' ', h('input', { type: 'number', value, min: 0, max: 127, 'aria-label': label + ' for ' + n, style: 'width:70px', onchange: e => fn(e.target.value.trim()) }));
+    const drive = (p.drive || {})[n] || '';
+    const put = (key, v) => setPlay(s, { [key]: Object.assign({}, p[key], { [n]: v }) });
+    return h('div', { class: 'row' },
+      select(drive, [['', 'MIDI: as before'], ['step', 'STEP'], ['trigger', 'TRIGGER'], ['free', 'FREE RUN'], ['beat', 'BEAT SYNC']], v => put('drive', v)),
+      drive && drive !== 'step' ? select((p.retrig || {})[n] || '', [['', 'retrigger: default'], ['restart', 'note again: restart'], ['ignore', 'note again: ignore'], ['queue', 'note again: after this pass']], v => put('retrig', v)) : null,
+      drive === 'beat' ? h('span', {}, 'frames/beat ', h('input', { type: 'number', min: 0.1, step: 0.5, value: (p.fpb || {})[n] || 2, 'aria-label': 'frames per beat for ' + n, style: 'width:70px', onchange: e => put('fpb', Math.max(0.1, +e.target.value || 2)) })) : null,
+      select(kinds[n] || '', [['', 'as drawn'], ['once', 'ONE SHOT'], ['loop', 'LOOP']], v => setPlay(s, { kinds: Object.assign({}, kinds, { [n]: v }) })),
+      select(back[n] || '', [['', 'then: rest'], ...names.filter(x => x !== n).map(x => [x, 'then: ' + x])], v => setPlay(s, { back: Object.assign({}, back, { [n]: v }) })),
+      input('note', rule ? rule.lo : '', v => trigger(v, rule ? (rule.ch || [])[0] : 0)),
+      input('ch', rule && rule.ch && rule.ch[0] || '', v => rule ? trigger(String(rule.lo), +v) : say('Set the note first')));
+  }
 
   /* ---------- sourcing ---------- */
   const cats = { favourites: true, highscores: true, manual: true, all: false };
@@ -821,11 +1052,13 @@
           select(p.unit || 'beat', [['beat', 'beats'], ['bar', 'bars'], ['sec', 'seconds']], v => setPlay(s, { unit: v }))) : null,
         mode !== 'midi' ? h('label', { class: 'row' }, h('input', { type: 'checkbox', id: 'smooth', checked: p.smooth !== false, onchange: e => setPlay(s, { smooth: e.target.checked }) }), 'Smooth: finish the move before changing') : null,
         h('div', { class: 'row' }, h('label', {}, 'Speed'), number(s.speed, v => edit(() => s.speed = v), 'speed')),
-        h('h3', {}, 'Moves (ticked = used) · speed'),
+        h('h3', {}, 'Moves (ticked = used) · speed · playback · MIDI note'),
+        h('div', { class: 'muted' }, 'Give a move a note, then choose: STEP (one frame per note), TRIGGER (starts it), FREE RUN (own speed) or BEAT SYNC (tempo). ONE SHOT / LOOP is separate.'),
         names.map(n => h('div', { class: 'row move', 'data-move': n },
           h('label', {}, h('input', { type: 'checkbox', checked: !off.includes(n), 'aria-label': 'use ' + n, onchange: e => setPlay(s, { off: e.target.checked ? off.filter(x => x !== n) : off.concat(n) }) })),
           btn(n, () => setPlay(s, { mode: 'manual', pick: n }), press(mode === 'manual' && picked === n, { class: 'grow' + (mode === 'manual' && picked === n ? ' on' : '') })),
-          number(speeds[n] || 1, v => setPlay(s, { speeds: Object.assign({}, speeds, { [n]: v }) })))),
+          number(speeds[n] || 1, v => setPlay(s, { speeds: Object.assign({}, speeds, { [n]: v }) })),
+          moveExtras(s, p, n, names))),
         h('div', { class: 'row' }, btn('EDIT MOVES', () => frameEditor(a)))];
     },
     MUSIC() {
@@ -1160,6 +1393,7 @@
       beats++;
       if ((!was || pendingLocal || beats % 4 === 0) && !gesture) {
         const n = await sync(!was);
+        await readPcIndex();
         await adopt();
         if (!was) { await refreshSources(); say('PC connected'); }
         if ((n.got || n.conflicts) && !overlayKind && !/INPUT|SELECT/.test(document.activeElement.tagName)) draw();
@@ -1179,6 +1413,7 @@
 
   /* the Dropbox library: at start, when the internet or the app comes back, and each minute on screen */
   await cloud.load();
+  await readPcIndex().catch(() => {});
   cloudRefresh();
   window.addEventListener('online', () => cloudRefresh());
   document.addEventListener('visibilitychange', () => { if (!document.hidden) cloudRefresh(); });

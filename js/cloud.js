@@ -71,34 +71,73 @@
     }
 
     /* one call with a current token; signs in again by itself */
-    async function send(url, headers, body, again) {
+    async function send(url, headers, body, again, signal) {
       try {
         if (!access || Date.now() > until) await token({ grant_type: 'refresh_token', refresh_token: account.refresh });
       } catch (e) {
         if (e.refused) { await write('dropbox', { appKey: account.appKey, folder: account.folder }); account = await read('dropbox'); throw new Error('Dropbox sign-in ended: connect again'); }
         throw e;
       }
-      const r = await call(url, { method: 'POST', headers: Object.assign({ Authorization: 'Bearer ' + access }, headers), body });
+      const r = await call(url, { method: 'POST', headers: Object.assign({ Authorization: 'Bearer ' + access }, headers), body, signal });
       if (r.status === 401) {
         const why = await r.json().catch(() => ({}));
         if (/missing_scope/.test(JSON.stringify(why))) throw new Error('Dropbox permission missing: tick it on the app’s Permissions tab, then DISCONNECT and connect again');
-        if (!again) { access = ''; return send(url, headers, body, true); }
+        if (!again) { access = ''; return send(url, headers, body, true, signal); }
       }
-      if (!r.ok && r.status !== 409) throw new Error('Dropbox ' + r.status);
+      if (!r.ok && r.status !== 409) throw Object.assign(new Error('Dropbox ' + r.status), { status: r.status });
       return r;
     }
-    async function download(name) {
-      const r = await send(DOWNLOAD, { 'Dropbox-API-Arg': header({ path: path(name) }) });
+    async function download(name, signal) {
+      const r = await send(DOWNLOAD, { 'Dropbox-API-Arg': header({ path: path(name) }) }, undefined, false, signal);
       if (r.status === 409) throw Object.assign(new Error(name + ' is not in the Dropbox folder yet'), { missing: true });
       return r.json();
     }
     async function upload(name, text, mode) {
       const r = await send(UPLOAD, { 'Content-Type': 'application/octet-stream', 'Dropbox-API-Arg': header({ path: path(name), mode: mode || 'add', autorename: true, mute: true }) }, new TextEncoder().encode(text));
       if (r.status === 409) throw new Error('Dropbox would not write ' + name);
+      return r.json().catch(() => ({}));
     }
     /* scene copies; a new one never replaces an older one */
     const putScene = (name, scene) => upload('exchange/' + name, JSON.stringify(scene));
     const getScene = name => download('exchange/' + name);
+    const putRepair = (name, record) => upload('repairs/' + name, JSON.stringify(record), 'add');
+
+    /* every scene, kept the same on each connected device. Changed in two places: both are kept. */
+    async function syncScenes() {
+      const json = { 'Content-Type': 'application/json' }, there = {};
+      let r = await send(LIST, json, JSON.stringify({ path: path('scenes') }));
+      while (r.status !== 409) {
+        const j = await r.json();
+        j.entries.forEach(e => { if (e['.tag'] === 'file' && e.name.endsWith('.json')) there[e.name.slice(0, -5)] = e.rev; });
+        if (!j.has_more) break;
+        r = await send(LIST + '/continue', json, JSON.stringify({ cursor: j.cursor }));
+      }
+      const state = await read('dropbox-scenes'), seen = Object.assign({}, state.seen), here = await db.list('configs'), changed = [];
+      const hash = c => T.contentHash(Object.assign({}, c, { syncedHash: undefined }));
+      for (const id of new Set([...here.map(c => c.id), ...Object.keys(there)])) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(id)) continue;
+        let mine = here.find(c => c.id === id);
+        const was = seen[id] || {};
+        if (there[id] && there[id] !== was.rev) {
+          const theirs = await download('scenes/' + id + '.json');
+          if (!theirs || theirs.id !== id || !Array.isArray(theirs.sprites)) continue;
+          if (!mine || (was.hash && hash(mine) === was.hash)) {
+            await db.put('configs', Object.assign({}, theirs, { rev: mine ? mine.rev : 0 }), { keepTime: true });
+            seen[id] = { rev: there[id], hash: hash(theirs) }; changed.push(id); continue;
+          }
+          if (hash(mine) === hash(theirs)) { seen[id] = { rev: there[id], hash: hash(mine) }; continue; }
+          if (!theirs.deleted) { await db.put('configs', Object.assign({}, theirs, { id: id.slice(0, 80) + '-other-' + there[id].slice(-6), name: theirs.name + ' (other device)', level: 'spare', rev: 0 })); changed.push(id); }
+          was.hash = '';                                            // mine goes up over it; theirs is now a copy
+        }
+        if (mine && hash(mine) !== was.hash) {
+          const up = await upload('scenes/' + id + '.json', JSON.stringify(mine), 'overwrite');
+          seen[id] = { rev: up.rev || there[id] || 'sent', hash: hash(mine) };
+        }
+      }
+      await write('dropbox-scenes', { seen });
+      return changed;
+    }
+
     async function listScenes() {
       const json = { 'Content-Type': 'application/json' }, names = [];
       let r = await send(LIST, json, JSON.stringify({ path: path('exchange') }));
@@ -112,11 +151,11 @@
     }
 
     /* one sprite, saved on this device. A copy edited here is never replaced. */
-    async function get(id) {
+    async function get(id, signal) {
       const entry = list.find(e => e.id === id), old = await db.get('assets', id);
       if (old && (!entry || old.cloudSha === entry.sha || !old.cloudHash || picture(old) !== old.cloudHash)) return { asset: old, changed: false };
       if (!entry) throw new Error('not in the Dropbox library');
-      const got = await download('assets/' + id + '.json');
+      const got = await download('assets/' + id + '.json', signal);
       if (!valid(got, id)) throw new Error(entry.name + ': the file in Dropbox is damaged');
       const rec = Object.assign({}, got, { rev: old ? old.rev : 0, syncedHash: old ? old.syncedHash : got.syncedHash, cloudSha: entry.sha, cloudHash: picture(got) });
       return { asset: await db.put('assets', rec), changed: true };
@@ -132,15 +171,18 @@
       }
       if (!manifest || manifest.type !== 'sprite-library' || !Array.isArray(manifest.assets)) throw new Error('the manifest in Dropbox is not a sprite library');
       const fresh = manifest.assets.filter(e => e && /^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(e.id) && typeof e.sha === 'string' && typeof e.name === 'string');
-      const known = new Set(list.map(e => e.id)), added = fresh.filter(e => !known.has(e.id)).length;
+      const known = new Set(list.map(e => e.id)), added = fresh.filter(e => !known.has(e.id)).length, moved = JSON.stringify(list) !== JSON.stringify(fresh);
       list = fresh; checked = new Date().toISOString();
       await write('dropbox-manifest', { assets: list, checked });
       let updated = 0;
       for (const e of list) {
         const old = await db.get('assets', e.id);
-        if (old && old.cloudSha && old.cloudSha !== e.sha && (await get(e.id)).changed) updated++;
+        if (old && old.cloudSha && old.cloudSha !== e.sha) {
+          try { if ((await get(e.id)).changed) updated++; }
+          catch (e) { if (!e.missing) console.warn('Dropbox sprite update:', e.message); }
+        }
       }
-      return { added, updated };
+      return { added, updated, moved };
     }
 
     function refresh() {
@@ -150,7 +192,7 @@
       return running;
     }
 
-    return { load, begin, finish, disconnect, refresh, get, putScene, getScene, listScenes,
+    return { load, begin, finish, disconnect, refresh, get, putScene, getScene, listScenes, putRepair, syncScenes,
       get pending() { return !!account.verifier; },
       get connected() { return !!account.refresh; }, get appKey() { return account.appKey || ''; }, get folder() { return account.folder || ''; },
       get entries() { return list; }, get checked() { return checked; }, get error() { return error; } };

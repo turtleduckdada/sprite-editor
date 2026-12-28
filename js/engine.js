@@ -187,6 +187,12 @@
     const animName = it => it.rt.anim && it.asset.anims[it.rt.anim] ? it.rt.anim
       : it.asset.anims[it.inst.idle] ? it.inst.idle : it.inst.anim && it.asset.anims[it.inst.anim] ? it.inst.anim : Object.keys(it.asset.anims)[0];
 
+    const kindOf = (it, n) => (it.inst.play && it.inst.play.kinds && it.inst.play.kinds[n]) || '';   // '' as before, 'once', 'loop'
+    const backOf = (it, n) => { const b = it.inst.play && it.inst.play.back && it.inst.play.back[n]; return b && b !== n && it.asset.anims[b] ? b : null; };
+    /* MIDI playback per move: 'step', 'trigger', 'free', 'beat'; '' = as before */
+    const driveOf = (it, n) => { const d = it.inst.play && it.inst.play.drive && it.inst.play.drive[n]; return ['step', 'trigger', 'free', 'beat'].includes(d) ? d : ''; };
+    const retrigOf = (it, n, d) => (it.inst.play && it.inst.play.retrig && it.inst.play.retrig[n]) || (d === 'free' || d === 'beat' ? 'ignore' : 'restart');
+    const fpbOf = (it, n) => Math.max(0.1, +(it.inst.play && it.inst.play.fpb && it.inst.play.fpb[n]) || 2);
     const disabled = (it, n) => !!(it.inst.play && (it.inst.play.off || []).includes(n));
     const pace = (it, n) => Math.max(0.05, it.inst.speed * ((it.inst.play && it.inst.play.speeds && it.inst.play.speeds[n]) || 1));
 
@@ -198,6 +204,18 @@
       if (!names.length && modeOf(it.inst) !== 'midi') return false;
       if (names.length && !(rule && rule.on === 'test')) { names = names.filter(n => !disabled(it, n)); if (!names.length) return false; }
       const name = names.length ? names[Math.floor(random() * names.length) % names.length] : animName(it);
+      const drive = driveOf(it, name), rt = it.rt;
+      if (drive) {
+        const running = rt.anim === name && rt.drive === drive && rt.startAt > NEVER;
+        if (drive === 'step') { rt.step = running ? rt.step + 1 : 0; Object.assign(rt, { anim: name, drive, startAt: running ? rt.startAt : t, releasedAt: NEVER, waitAt: t, rule: { driven: true } }); rt.attacks++; return true; }
+        const retrig = running ? retrigOf(it, name, drive) : '';
+        if (retrig === 'ignore') return true;
+        if (retrig === 'queue') { rt.queued = true; return true; }
+        Object.assign(rt, { anim: name, drive, startAt: t, beat0: hub.clockRunning() ? hub.beat(t) : null, queued: false, releasedAt: NEVER, waitAt: t, rule: { driven: true }, vel: vel === undefined ? 100 : vel });
+        rt.attacks++;
+        return true;
+      }
+      rt.drive = '';
       const seq = sequence(it.asset.anims[name]), was = seq.indexOf(it.rt.shown);
       /* always differs from the picture on screen: one-shots start at the start, loops move one frame on */
       it.rt.offset = (rule && rule.once) || it.asset.anims[name].loopFrom > 0 ? (was === 0 || it.rt.shown < 0 ? 1 % seq.length : 0) : (Math.max(0, was) + 1) % seq.length;
@@ -254,7 +272,7 @@
         else if (e.type === 'mute' && e.on && muted(it)) rest(it);
       }
     });
-    function rest(it) { Object.assign(it.rt, { anim: null, startAt: NEVER, releasedAt: NEVER, waitAt: null, run: null }); it.rt.held.clear(); }
+    function rest(it) { Object.assign(it.rt, { drive: '', step: 0, queued: false, anim: null, startAt: NEVER, releasedAt: NEVER, waitAt: null, run: null }); it.rt.held.clear(); }
 
     /* The movement of an AUTO / MANUAL / RANDOM sprite when no MIDI move is running. Returns null = at rest. */
     function moving(it, t, sync) {
@@ -278,28 +296,70 @@
         target = r.target;
       }
       r.slot = slot;
+      /* a finished ONE SHOT hands over to its return move until something else is asked for */
+      const wanted = target;
+      if (r.done && r.done !== wanted) r.done = null;
+      if (r.done) target = backOf(it, r.done) || (anims[it.inst.idle] && it.inst.idle !== r.done ? it.inst.idle : r.done);
+      const lockOf = n => driveOf(it, n) === 'free' ? 0 : driveOf(it, n) === 'beat' && beats !== null ? fpbOf(it, n) : lock;
       const frames = name => sequence(anims[name]);
       const length = name => frames(name).reduce((a, i) => a + Math.max(10, it.asset.frames[i].ms || 100), 0);
-      const cycles = name => Math.floor((lock ? (beats - r.beat0) * lock * pace(it, name) / frames(name).length : (t - r.t0) * pace(it, name) / length(name)) + 1e-6);
+      const cycles = name => Math.floor((lockOf(name) ? (beats - r.beat0) * lockOf(name) * pace(it, name) / frames(name).length : (t - r.t0) * pace(it, name) / length(name)) + 1e-6);
       const start = (name, time, beat) => { r.name = name; r.t0 = time; r.beat0 = beat; r.mark = null; };
       if (r.name === null) start(target, t, 0);
       else if (!anims[r.name] || (mode !== 'manual' && !on.includes(r.name)) || (target !== r.name && p.smooth === false)) start(target, t, beats || 0);
       else if (target !== r.name) {
         if (r.mark === null) r.mark = cycles(r.name);
         if (cycles(r.name) > r.mark) {                               // the move has reached its end: now change
-          const n = r.mark + 1, v = pace(it, r.name), at = r.t0 + n * length(r.name) / v, beat = lock ? r.beat0 + n * frames(r.name).length / (lock * v) : 0;
-          start(target, t - at > 500 ? t : at, lock && beats - beat > 1 ? beats : beat);
+          const l = lockOf(r.name), n = r.mark + 1, v = pace(it, r.name), at = r.t0 + n * length(r.name) / v, beat = l ? r.beat0 + n * frames(r.name).length / (l * v) : 0;
+          start(target, t - at > 500 ? t : at, l && beats - beat > 1 ? beats : beat);
         }
       } else r.mark = null;
+      if (kindOf(it, r.name) === 'once' && cycles(r.name) >= 1) {
+        const back = backOf(it, r.name) || (anims[it.inst.idle] && it.inst.idle !== r.name ? it.inst.idle : null);
+        if (r.name === wanted) r.done = r.name;
+        if (!back) { const s = frames(r.name); return { name: r.name, seq: s, frame: s[s.length - 1] }; }
+        start(back, t, beats || 0);
+      }
       const seq = frames(r.name), v = pace(it, r.name);
-      if (lock) return { name: r.name, seq, frame: seq[((Math.floor((beats - r.beat0) * lock * v + 1e-6) % seq.length) + seq.length) % seq.length] };
+      const l = lockOf(r.name);
+      if (l) return { name: r.name, seq, frame: seq[((Math.floor((beats - r.beat0) * l * v + 1e-6) % seq.length) + seq.length) % seq.length] };
       let ms = (Math.max(0, t - r.t0) * v) % length(r.name), k = 0;
       while (ms >= Math.max(10, it.asset.frames[seq[k]].ms || 100)) ms -= Math.max(10, it.asset.frames[seq[k++]].ms || 100);
       return { name: r.name, seq, frame: seq[k] };
     }
 
+    /* a move fired by MIDI in one of the four modes; note-off does not stop it. null = finished, at rest */
+    function driven(it, t) {
+      const rt = it.rt, asset = it.asset, name = rt.anim, drive = rt.drive;
+      const seq = sequence(asset.anims[name]), n = seq.length, dur = i => Math.max(10, asset.frames[i].ms || 100);
+      const once = (kindOf(it, name) || (drive === 'trigger' ? 'once' : 'loop')) === 'once';
+      const speed = Math.max(0.05, pace(it, name) * (rt.rule && rt.rule.velSpeed ? 0.5 + rt.vel / 127 : 1));
+      let pos, done;
+      if (drive === 'step') { pos = rt.step; done = once && pos >= n; }
+      else if (drive === 'beat') {
+        /* musical tempo from the clock; with no clock, 120 BPM */
+        if (hub.clockRunning() && rt.beat0 === null) rt.beat0 = hub.beat(t);
+        const beats = hub.clockRunning() ? hub.beat(t) - rt.beat0 : (t - rt.startAt) / 500;
+        pos = Math.floor(Math.max(0, beats) * fpbOf(it, name) * speed + 1e-6); done = once && pos >= n;
+      } else {
+        const total = seq.reduce((a, i) => a + dur(i), 0);
+        let ms = Math.max(0, t - rt.startAt) * speed, k = Math.floor(ms / total) * n;
+        ms %= total;
+        while (ms >= dur(seq[k % n])) ms -= dur(seq[k++ % n]);
+        pos = k; done = once && pos >= n;
+      }
+      if (rt.queued && pos >= n) { Object.assign(rt, { startAt: t, beat0: hub.clockRunning() ? hub.beat(t) : null, queued: false }); return { name, seq, frame: seq[0] }; }
+      if (!done) return { name, seq, frame: seq[pos % n] };
+      const back = rt.rule && rt.rule.returned ? null : backOf(it, name);
+      if (!back) { Object.assign(rt, { startAt: NEVER, anim: null, drive: '', step: 0 }); return null; }
+      Object.assign(rt, { anim: back, drive: driveOf(it, back) || 'free', startAt: t, beat0: hub.clockRunning() ? hub.beat(t) : null, step: 0, rule: { driven: true, returned: true } });
+      const s = sequence(asset.anims[back]);
+      return { name: back, seq: s, frame: s[0] };
+    }
+
     function sustaining(it, t) {
-      const r = it.rt.rule;
+      const r = it.rt.rule, kind = it.rt.anim ? kindOf(it, it.rt.anim) : '';
+      if (kind) return kind === 'loop';
       if (r && (r.once || r.hit)) return false;             // drum-like: one pass per hit, held or not
       if (it.rt.held.size) return true;
       return rules(it, 'strip').some(r => !r.once && !r.hit && hub.strips[r.strip] && hub.strips[r.strip].armed && !hub.strips[r.strip].muted && !owned(it, r, t));
@@ -320,7 +380,11 @@
       let seq = sequence(asset.anims[name]);
       /* loop point: frames before loopFrom are a lead-in, the rest repeat */
       const loopFrom = () => Math.max(0, Math.min(seq.length - 1, asset.anims[rt.anim || name].loopFrom | 0));
-      if (mode === 'midi' && sync && hub.clockRunning()) {
+      if (rt.drive && rt.startAt > NEVER && asset.anims[rt.anim]) {
+        const m = driven(it, t);
+        if (m) { name = m.name; seq = m.seq; frame = m.frame; playing = true; }
+        else { name = animName(it); seq = sequence(asset.anims[name]); }
+      } else if (mode === 'midi' && sync && hub.clockRunning()) {
         const n = sync.anim && sync.anim.filter(a => asset.anims[a]);
         if (n && n.length) { name = n[Math.floor(hub.beat(t) / 8) % n.length]; seq = sequence(asset.anims[name]); }
         frame = seq[Math.floor(hub.beat(t) * (sync.fpb || 2) * pace(it, name)) % seq.length]; playing = true;
@@ -339,12 +403,16 @@
         const step = stepAt(t);
         let end = Infinity;
         if (!sustaining(it, t)) {
-          const n = seq.length, once = rule && rule.once;
+          const n = seq.length, once = (rule && rule.once) || kindOf(it, name) === 'once';
           const min = Math.max(once ? 1 : n - 1, rt.releasedAt > rt.startAt ? stepAt(rt.releasedAt) + 1 : 1);
           end = min + (span - ((rt.offset + min - n) % span + span) % span) % span;   // play on to the loop point, no snap
         }
         if (step < end) { frame = at(rt.offset + step); playing = true; }
-        else { rt.startAt = NEVER; rt.anim = null; name = animName(it); seq = sequence(asset.anims[name]); }
+        else {
+          const back = rule && rule.returned ? null : backOf(it, name);
+          if (back) { Object.assign(rt, { anim: back, startAt: t, releasedAt: NEVER, rule: { returned: true }, offset: 0 }); name = back; seq = sequence(asset.anims[name]); frame = seq[0]; playing = true; }
+          else { rt.startAt = NEVER; rt.anim = null; name = animName(it); seq = sequence(asset.anims[name]); }
+        }
       }
       if (frame === undefined && mode !== 'midi') {
         const m = moving(it, t, sync);

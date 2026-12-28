@@ -3,11 +3,15 @@
    Browser only. */
 (function (root) {
   'use strict';
-  function createRenderer(player) {
+  function createRenderer(player, imageLimit = Infinity) {
     const images = new Map(), painted = new Map();
     function image(url) {
       let i = images.get(url);
-      if (!i) { i = new Image(); i.src = url; images.set(url, i); }
+      if (!i) {
+        i = new Image(); i.src = url;
+        if (images.size >= imageLimit) images.delete(images.keys().next().value);
+      } else if (Number.isFinite(imageLimit)) images.delete(url);
+      images.set(url, i);
       return i.complete && i.naturalWidth ? i : null;
     }
     /* the sheet with its background keyed out and the palette swaps applied, made once */
