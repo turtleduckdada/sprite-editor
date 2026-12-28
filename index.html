@@ -45,6 +45,8 @@ input[type=checkbox]{accent-color:#d70000}input[type=range]{accent-color:#d70000
 #overlay[hidden]{display:none}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px}
 .card{border:1px solid #4a4a4a;background:#141414;border-radius:10px;padding:8px;text-align:center}
+.virtual-cards{position:relative;display:block;overflow-anchor:none}
+.virtual-cards>.card{position:absolute;box-sizing:border-box;overflow:auto;overflow-wrap:anywhere}
 canvas.thumb{width:128px;height:128px;image-rendering:pixelated;background:#1b1b1b;border-radius:8px}
 #sheetWrap{overflow:auto;max-height:55dvh;border:1px solid #4a4a4a;background:repeating-conic-gradient(#222 0 25%,#2c2c2c 0 50%) 0/16px 16px}
 #sheet{display:block;image-rendering:pixelated;touch-action:none}
